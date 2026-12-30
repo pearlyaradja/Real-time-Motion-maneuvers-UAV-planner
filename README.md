@@ -19,7 +19,7 @@ A modern, interactive 3D web-based visualization that requires **no installation
 
 #### Features:
 - Rendered in real-time WebGL using **Three.js** and **OrbitControls**.
-- Supports multiple UAVs path planning with inter-UAV collision avoidance.
+- Supports 1 to 8 UAVs with inter-UAV collision avoidance: the UAVs are planned one after another, and each new path keeps at least 2.5 m from the full length of every path already planned. If a UAV finds no path, it gets the highest priority and the group is planned again (up to 4 rounds).
 - **6-DOF dynamics engine** (`dynamics.js`): linear aerodynamic stability derivatives, RK4 integration, stall detection, and trim solving for level flight and coordinated turns.
 - **Analytic Steer** (`steerAnalytic`): closed-form circular-arc propagation aimed directly at each RRT sample (O(1) per candidate), mirroring the paper's `Steer()` function.
 - **k-Nearest retry**: tries up to 5 nearest nodes before discarding a sample, reducing wasted iterations near obstacles.

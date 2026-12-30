@@ -278,6 +278,12 @@ function clampSteerDuration(t) {
     return Math.min(2.2, Math.max(0.3, t));
 }
 
+/** True if a point lies inside the airspace (tiny rounding errors allowed). */
+function insideAirspace(p) {
+    const e = 1e-9;
+    return p.x >= -e && p.x <= X_MAX + e && p.y >= -e && p.y <= Y_MAX + e && p.z >= -e && p.z <= Z_MAX + e;
+}
+
 /**
  * The dynamics-aware equivalent of the paper's analytic Steer() (Sect. 6.3,
  * Eq. 3): given the node being steered away from and a target point, work
@@ -355,7 +361,9 @@ function steerAnalytic(fromNode, target) {
     }
 
     const s = propagateTrimKinematic(fromNode, psidot, zdot, duration, V);
-    if (s.x < 0 || s.x > X_MAX || s.y < 0 || s.y > Y_MAX || s.z < 0 || s.z > Z_MAX) return null;
+    // The whole arc has to stay inside the airspace, not only its end point.
+    const subTrajectory = sampleArcTrajectory(fromNode, psidot, zdot, duration, V);
+    if (!insideAirspace(s) || !subTrajectory.every(insideAirspace)) return null;
 
     const psidotDeg = (psidot * 180 / Math.PI).toFixed(1);
     const candidate = new Node(s.x, s.y, s.z, s.psi, {
@@ -364,7 +372,7 @@ function steerAnalytic(fromNode, target) {
         p: trim.p, q: trim.q, r: trim.r,
         controls: { delta_a: trim.delta_a, delta_e: trim.delta_e, delta_r: trim.delta_r, throttle: trim.throttle },
         primitiveName: `Analytic Trim (ψ̇=${psidotDeg}°/s)`,
-        subTrajectory: sampleArcTrajectory(fromNode, psidot, zdot, duration, V)
+        subTrajectory
     });
     candidate.parent = fromNode;
     candidate.cost = fromNode.cost + hitungJarak(fromNode, candidate);
@@ -451,8 +459,8 @@ function generatePrimitives(fromNode, stepSize, maxYaw, maxPitch) {
         }
 
         const s = sim.finalState;
-        if (s.x < 0 || s.x > X_MAX || s.y < 0 || s.y > Y_MAX || s.z < 0 || s.z > Z_MAX) {
-            continue; // left the airspace box
+        if (!insideAirspace(s) || !sim.trajectory.every(insideAirspace)) {
+            continue; // left the airspace box, at the end or on the way
         }
 
         const candidate = new Node(s.x, s.y, s.z, s.psi, {
@@ -523,31 +531,128 @@ function isNodeValid(node, obstacles, buffer) {
     return true;
 }
 
-// Memeriksa apakah segmen baru terlalu dekat dengan jalur UAV lain yang sudah ada
-function checkUavCollision(fromNode, toNode, existingPaths, minSeparation) {
-    const dist = hitungJarak(fromNode, toNode);
-    const steps = Math.max(2, Math.floor(dist / 0.5));
+// Minimum distance to keep between the paths of different UAVs (metres).
+const MIN_UAV_SEPARATION = 2.5;
+// Sub-trajectories store a turn as short straight pieces. A real arc bulges
+// out by at most ~0.06 m from such a piece, so two arcs need ~0.12 m extra.
+const ARC_CHORD_SLACK = 0.12;
+// Distance between neighbouring UAVs in the start/goal formation (metres).
+const FORMATION_SPACING = 5.0;
+// Planning rounds allowed when some UAVs cannot find a path (see app.js).
+const MAX_PLANNING_ROUNDS = 4;
 
-    for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const x = fromNode.x + (toNode.x - fromNode.x) * t;
-        const y = fromNode.y + (toNode.y - fromNode.y) * t;
-        const z = fromNode.z + (toNode.z - fromNode.z) * t;
+/**
+ * Start (or goal) positions for `count` UAVs around `base`: rows of up to
+ * four side by side, perpendicular to `heading`, stacked in height. The
+ * formation is moved as a whole when part of it would leave the airspace.
+ */
+function formationPositions(base, heading, count) {
+    if (count <= 1) return [{ x: base.x, y: base.y, z: base.z }];
+    const pts = [];
+    for (let i = 0; i < count; i++) {
+        const layer = Math.floor(i / 4);
+        const inRow = Math.min(4, count - layer * 4);
+        const offset = ((i % 4) - (inRow - 1) / 2) * FORMATION_SPACING;
+        pts.push({
+            x: base.x - Math.sin(heading) * offset,
+            y: base.y + Math.cos(heading) * offset,
+            z: base.z + layer * FORMATION_SPACING
+        });
+    }
+    for (const [key, max] of [['x', X_MAX], ['y', Y_MAX], ['z', Z_MAX]]) {
+        const lo = Math.min(...pts.map(p => p[key]));
+        const hi = Math.max(...pts.map(p => p[key]));
+        const shift = lo < 0 ? -lo : (hi > max ? max - hi : 0);
+        pts.forEach(p => { p[key] += shift; });
+    }
+    return pts;
+}
 
-        for (const path of existingPaths) {
-            for (const otherNode of path) {
-                const d = Math.sqrt(
-                    Math.pow(x - otherNode.x, 2) +
-                    Math.pow(y - otherNode.y, 2) +
-                    Math.pow(z - otherNode.z, 2)
-                );
-                if (d < minSeparation) {
-                    return false; // Terlalu dekat dengan jalur UAV lain (tabrakan)
+/** Shortest distance between the 3D segments a-b and c-d. */
+function segmentDistance(a, b, c, d) {
+    const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const vx = d.x - c.x, vy = d.y - c.y, vz = d.z - c.z;
+    const wx = a.x - c.x, wy = a.y - c.y, wz = a.z - c.z;
+    const A = ux * ux + uy * uy + uz * uz;
+    const E = vx * vx + vy * vy + vz * vz;
+    const F = vx * wx + vy * wy + vz * wz;
+    const EPS = 1e-9;
+    let s = 0, t = 0;
+    if (A <= EPS && E <= EPS) {
+        // both segments are points
+    } else if (A <= EPS) {
+        t = clamp(F / E, 0, 1);
+    } else {
+        const C = ux * wx + uy * wy + uz * wz;
+        if (E <= EPS) {
+            s = clamp(-C / A, 0, 1);
+        } else {
+            const B = ux * vx + uy * vy + uz * vz;
+            const den = A * E - B * B;
+            s = den > EPS ? clamp((B * F - C * E) / den, 0, 1) : 0;
+            t = (B * s + F) / E;
+            if (t < 0) { t = 0; s = clamp(-C / A, 0, 1); }
+            else if (t > 1) { t = 1; s = clamp((B - C) / A, 0, 1); }
+        }
+    }
+    const dx = wx + ux * s - vx * t, dy = wy + uy * s - vy * t, dz = wz + uz * s - vz * t;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+/** A polyline plus its bounding box, so far-away pieces are skipped quickly. */
+function makeTrack(points) {
+    const box = { xMin: Infinity, yMin: Infinity, zMin: Infinity, xMax: -Infinity, yMax: -Infinity, zMax: -Infinity };
+    for (const p of points) {
+        box.xMin = Math.min(box.xMin, p.x); box.xMax = Math.max(box.xMax, p.x);
+        box.yMin = Math.min(box.yMin, p.y); box.yMax = Math.max(box.yMax, p.y);
+        box.zMin = Math.min(box.zMin, p.z); box.zMax = Math.max(box.zMax, p.z);
+    }
+    return { points, box };
+}
+
+/** The flown points of every tree edge on a path, one track per edge. */
+function pathToTracks(path) {
+    const tracks = [];
+    for (let i = 1; i < path.length; i++) {
+        tracks.push(makeTrack(path[i].subTrajectory || [path[i - 1], path[i]]));
+    }
+    return tracks;
+}
+
+/** All points an aircraft passes through when it flies `path`. */
+function flownPoints(path) {
+    const pts = [{ x: path[0].x, y: path[0].y, z: path[0].z }];
+    for (const track of pathToTracks(path)) {
+        for (const p of track.points) {
+            if (hitungJarak(p, pts[pts.length - 1]) > 1e-3) pts.push({ x: p.x, y: p.y, z: p.z });
+        }
+    }
+    return pts;
+}
+
+/**
+ * True if the edge fromNode -> toNode keeps `minSeparation` from everything
+ * in `otherTracks`. Whole segments are compared, not only waypoints, so
+ * two paths cannot cross between two waypoints.
+ */
+function checkUavCollision(fromNode, toNode, otherTracks, minSeparation) {
+    if (otherTracks.length === 0) return true;
+    const limit = minSeparation + ARC_CHORD_SLACK;
+    const own = makeTrack(toNode.subTrajectory || [fromNode, toNode]);
+    for (const other of otherTracks) {
+        const a = own.box, b = other.box;
+        if (a.xMin - limit > b.xMax || a.xMax + limit < b.xMin ||
+            a.yMin - limit > b.yMax || a.yMax + limit < b.yMin ||
+            a.zMin - limit > b.zMax || a.zMax + limit < b.zMin) continue;
+        for (let i = 1; i < own.points.length; i++) {
+            for (let j = 1; j < other.points.length; j++) {
+                if (segmentDistance(own.points[i - 1], own.points[i], other.points[j - 1], other.points[j]) < limit) {
+                    return false;
                 }
             }
         }
     }
-    return true; // Aman
+    return true;
 }
 
 function extractPath(goalNode) {

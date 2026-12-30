@@ -249,12 +249,12 @@ function drawStartGoalMarkers(start, goal, uavCount = 1) {
         markersGroup.remove(markersGroup.children[0]);
     }
     const pathColors = [0x00f0ff, 0xbd5eff, 0x39ff14, 0xff0055, 0xeab308, 0xff7700];
-    const spacing = 3.5;
+    const starts = formationPositions(start, start.psi, uavCount);
+    const goals = formationPositions(goal, start.psi, uavCount);
 
     for (let i = 0; i < uavCount; i++) {
-        const offset = (i - (uavCount - 1) / 2) * spacing;
-        const start_i = { x: start.x, y: start.y + offset, z: start.z };
-        const goal_i = { x: goal.x, y: goal.y + offset, z: goal.z };
+        const start_i = starts[i];
+        const goal_i = goals[i];
         const color = pathColors[i % pathColors.length];
 
         const startGeom = new THREE.SphereGeometry(1.0, 16, 16);
@@ -339,21 +339,25 @@ function runPlannerBatched(batchSize) {
     const bestGoalNodes = [];
     const minGoalCosts = [];
     const iters = [];
-    // Only an UAV's ACTUAL flown path (once found) is used to keep later
-    // UAVs clear of it. Using the whole raw search tree here (as before)
-    // meant every failed/unused exploration branch counted as an
-    // "obstacle" for the next UAV, which made it nearly impossible for
-    // UAV 2+ to find any path at all.
+    // Prioritized planning: the UAVs are planned one after another, and the
+    // FINAL path of each finished UAV is a fixed obstacle for the next one.
+    // Searching for all UAVs at the same time (as before) let an earlier UAV
+    // change its path after a later one had already been planned around it.
     const solvedPaths = [];
     const pathColors = [0x00f0ff, 0xbd5eff, 0x39ff14, 0xff0055, 0xeab308, 0xff7700];
-    const spacing = 3.5;
-    const minSeparation = 2.5;
+    const minSeparation = MIN_UAV_SEPARATION;
     const goalNodes = [];
+    const starts = formationPositions(conf.start, conf.start.psi, uavCount);
+    const goals = formationPositions(conf.goal, conf.start.psi, uavCount);
+    let order = goals.map((_, i) => i); // priority order, first = planned first
+    let current = 0;          // position in `order` of the UAV being planned
+    let round = 1;
+    let bestRound = null;     // result of the round that solved most UAVs
+    let otherTracks = null;   // what that UAV has to keep clear of
 
     for (let i = 0; i < uavCount; i++) {
-        const offset = (i - (uavCount - 1) / 2) * spacing;
-        const start_i = new Node(conf.start.x, conf.start.y + offset, conf.start.z, conf.start.psi);
-        const goal_i = new Node(conf.goal.x, conf.goal.y + offset, conf.goal.z);
+        const start_i = new Node(starts[i].x, starts[i].y, starts[i].z, conf.start.psi);
+        const goal_i = new Node(goals[i].x, goals[i].y, goals[i].z);
         goalNodes.push(goal_i);
 
         if (!isNodeValid(start_i, OBSTACLES, conf.safetyBuffer)) {
@@ -372,21 +376,34 @@ function runPlannerBatched(batchSize) {
 
         let activeTreesCount = 0;
 
-        for (let uavIdx = 0; uavIdx < uavCount; uavIdx++) {
+        // Move on to the next UAV once the current one has used its budget
+        // (or cannot start at all because its start is blocked).
+        while (current < uavCount && (iters[order[current]] >= conf.maxIter ||
+               !isNodeValid(trees[order[current]][0], OBSTACLES, conf.safetyBuffer))) {
+            current++;
+            otherTracks = null;
+        }
+
+        if (current < uavCount) {
+            const uavIdx = order[current];
             const localTreeNodes = trees[uavIdx];
             const color = pathColors[uavIdx % pathColors.length];
             const goal_i = goalNodes[uavIdx];
 
-            if (!isNodeValid(localTreeNodes[0], OBSTACLES, conf.safetyBuffer)) {
-                continue;
-            }
-
             if (iters[uavIdx] < conf.maxIter) {
                 activeTreesCount++;
-                // Only prior UAVs that have ALREADY found a real path
-                // constrain this one -- computed once per UAV per frame,
-                // not per-candidate, to keep this cheap.
-                const priorSolvedPaths = solvedPaths.slice(0, uavIdx).filter(p => p !== null);
+                // Built once per UAV: the final paths of all UAVs planned
+                // before this one, plus the start and goal points of every
+                // other UAV so that this path does not block them.
+                if (otherTracks === null) {
+                    otherTracks = [];
+                    for (let k = 0; k < uavCount; k++) {
+                        if (k === uavIdx) continue;
+                        otherTracks.push(makeTrack([starts[k], starts[k]]));
+                        otherTracks.push(makeTrack([goals[k], goals[k]]));
+                        if (solvedPaths[k]) otherTracks.push(...pathToTracks(solvedPaths[k]));
+                    }
+                }
 
                 // Ekspansi satu batch node untuk UAV saat ini
                 for (let b = 0; b < batchSize; b++) {
@@ -410,7 +427,7 @@ function runPlannerBatched(batchSize) {
                         const analytic = steerAnalytic(nearest, rnd);
                         if (analytic &&
                             checkCollision(nearest, analytic, OBSTACLES, conf.safetyBuffer, analytic.subTrajectory) &&
-                            checkUavCollision(nearest, analytic, priorSolvedPaths, minSeparation)) {
+                            checkUavCollision(nearest, analytic, otherTracks, minSeparation)) {
                             bestCandidate = analytic;
                             usedNearest = nearest;
                             break;
@@ -421,7 +438,7 @@ function runPlannerBatched(batchSize) {
                             let fb = null, fbBestD = Infinity;
                             for (const cand of fallbackCandidates) {
                                 if (checkCollision(nearest, cand.candidate, OBSTACLES, conf.safetyBuffer, cand.candidate.subTrajectory) &&
-                                    checkUavCollision(nearest, cand.candidate, priorSolvedPaths, minSeparation)) {
+                                    checkUavCollision(nearest, cand.candidate, otherTracks, minSeparation)) {
                                     const d = hitungJarak(cand.candidate, rnd);
                                     if (d < fbBestD) { fbBestD = d; fb = cand.candidate; }
                                 }
@@ -441,7 +458,7 @@ function runPlannerBatched(batchSize) {
 
                         if (hitungJarak(bestCandidate, goal_i) <= conf.goalThreshold) {
                             if (checkCollision(bestCandidate, goal_i, OBSTACLES, conf.safetyBuffer) &&
-                                checkUavCollision(bestCandidate, goal_i, priorSolvedPaths, minSeparation)) {
+                                checkUavCollision(bestCandidate, goal_i, otherTracks, minSeparation)) {
                                 const cost = bestCandidate.cost + hitungJarak(bestCandidate, goal_i);
                                 if (cost < minGoalCosts[uavIdx]) {
                                     minGoalCosts[uavIdx] = cost;
@@ -466,11 +483,49 @@ function runPlannerBatched(batchSize) {
         const pct = totalBudget > 0 ? Math.min(100, Math.round(100 * totalItersDone / totalBudget)) : 100;
         document.getElementById('treeNodesVal').textContent = totalNodes;
         document.getElementById('stallRejectsVal').textContent = stallRejectCount;
-        updateStatus(`SEARCHING... ${pct}%`, 'text-planning');
+        updateStatus(`SEARCHING... ${pct}%` + (round > 1 ? ` (ROUND ${round})` : ''), 'text-planning');
 
         if (activeTreesCount > 0) {
             animationFrameId = requestAnimationFrame(step);
         } else {
+            // A UAV planned late can be boxed in by the earlier paths. Give
+            // the UAVs that failed the highest priority and plan again; the
+            // round that solved the most UAVs is the one that is shown.
+            const solvedCount = bestGoalNodes.filter(n => n !== null).length;
+            if (bestRound === null || solvedCount > bestRound.solvedCount) {
+                bestRound = { solvedCount, trees: trees.slice(), goalNodes: bestGoalNodes.slice() };
+            }
+            const failed = order.filter(k => bestGoalNodes[k] === null &&
+                isNodeValid(trees[k][0], OBSTACLES, conf.safetyBuffer));
+            if (uavCount > 1 && failed.length > 0 && round < MAX_PLANNING_ROUNDS) {
+                round++;
+                order = failed.concat(order.filter(k => !failed.includes(k)));
+                for (let k = 0; k < uavCount; k++) {
+                    trees[k] = [trees[k][0]];
+                    bestGoalNodes[k] = null;
+                    minGoalCosts[k] = Infinity;
+                    iters[k] = 0;
+                    solvedPaths[k] = null;
+                }
+                current = 0;
+                otherTracks = null;
+                while (treeGroup.children.length > 0) treeGroup.remove(treeGroup.children[0]);
+                animationFrameId = requestAnimationFrame(step);
+                return;
+            }
+            if (bestRound.goalNodes.some((n, k) => n !== bestGoalNodes[k])) {
+                // An earlier round was better: show that one instead.
+                while (treeGroup.children.length > 0) treeGroup.remove(treeGroup.children[0]);
+                for (let k = 0; k < uavCount; k++) {
+                    trees[k] = bestRound.trees[k];
+                    bestGoalNodes[k] = bestRound.goalNodes[k];
+                    trees[k].forEach(n => {
+                        if (n.parent) drawTreeBranch(n.parent, n, pathColors[k % pathColors.length]);
+                    });
+                }
+            }
+            const shownNodes = trees.reduce((sum, t) => sum + t.length, 0);
+
             const elapsed = performance.now() - startTime;
             let pathsFoundCount = 0;
 
@@ -491,7 +546,7 @@ function runPlannerBatched(batchSize) {
             document.getElementById('stallRejectsVal').textContent = stallRejectCount;
             if (pathsFoundCount > 0) {
                 treeGroup.visible = !document.getElementById('chkHideTree').checked;
-                populateResults(elapsed, totalNodes, pathsFoundCount, uavCount);
+                populateResults(elapsed, shownNodes, pathsFoundCount, uavCount);
             } else {
                 updateStatus('FAILED (NO PATH)', 'text-failed');
                 document.getElementById('timeVal').textContent = Math.round(elapsed) + ' ms';
@@ -533,10 +588,7 @@ function drawTreeBranch(fromNode, toNode, color = 0x93c5fd) {
 }
 
 function drawOptimalPath(path, color = 0x00f0ff) {
-    const points = [];
-    path.forEach(node => {
-        points.push(new THREE.Vector3(node.x, node.z, node.y));
-    });
+    const points = flownPoints(path).map(p => new THREE.Vector3(p.x, p.z, p.y));
     const geom = new THREE.BufferGeometry().setFromPoints(points);
     const line = new THREE.Line(geom, new THREE.LineBasicMaterial({
         color: color,
@@ -546,7 +598,7 @@ function drawOptimalPath(path, color = 0x00f0ff) {
 
     try {
         const curve = new THREE.CatmullRomCurve3(points);
-        const tubeGeom = new THREE.TubeGeometry(curve, 64, 0.4, 8, false);
+        const tubeGeom = new THREE.TubeGeometry(curve, Math.max(64, points.length), 0.4, 8, false);
         const tubeMat = new THREE.MeshBasicMaterial({
             color: color,
             transparent: true,
@@ -611,7 +663,7 @@ function simulateFlight() {
     }
 
     const flightCurves = finalPaths.map(path => {
-        const points = path.map(node => new THREE.Vector3(node.x, node.z, node.y));
+        const points = flownPoints(path).map(p => new THREE.Vector3(p.x, p.z, p.y));
         return new THREE.CatmullRomCurve3(points);
     });
 
